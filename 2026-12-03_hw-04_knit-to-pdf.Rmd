@@ -18,6 +18,7 @@ library(kableExtra)
 load("data/ICHS.RData")
 ```
 
+
 # Question 1
 
 ## Parse the model formula
