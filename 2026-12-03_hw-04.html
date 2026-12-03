@@ -1873,6 +1873,77 @@ print(fit_ichs)</code></pre>
 ## Signif. codes:  0 &#39;***&#39; 0.001 &#39;**&#39; 0.01 &#39;*&#39; 0.05 &#39;.&#39; 0.1 &#39; &#39; 1</code></pre>
 </div>
 </div>
+<div id="question-2" class="section level1" number="3">
+<h1><span class="header-section-number">3</span> Question 2</h1>
+<div id="features-shared-by-both-approaches" class="section level2" number="3.1">
+<h2><span class="header-section-number">3.1</span> Features shared by
+both approaches</h2>
+<ul>
+<li>Both can handle repeated measurements from the same person or
+observations from people in the same group, such as patients at the same
+hospital.</li>
+<li>Both can adjust for factors like age and include terms such as time
+or a treatment-by-time interaction.</li>
+<li>Both can be used for continuous, binary, and count outcomes.</li>
+</ul>
+</div>
+<div id="reasons-to-use-a-marginal-model-with-gee" class="section level2" number="3.2">
+<h2><span class="header-section-number">3.2</span> Reasons to use a
+marginal model with GEE</h2>
+<ul>
+<li>I want to answer a population-level question. For example, among
+children of the same age, how does the average probability of infection
+differ between those with and without xerophthalmia?</li>
+<li>I am mainly interested in estimating the overall association and
+reporting a confidence interval.</li>
+<li>If I have enough independent groups and the mean model is correctly
+specified, I can use robust standard errors even if my assumed pattern
+of within-group correlation is incorrect.</li>
+</ul>
+</div>
+<div id="reasons-to-think-twice-about-using-gee" class="section level2" number="3.3">
+<h2><span class="header-section-number">3.3</span> Reasons to think
+twice about using GEE</h2>
+<ul>
+<li>If I want to know how much children differ in their baseline
+infection risk, a standard GEE does not estimate that variation.</li>
+<li>With only a few independent groups, the usual robust standard errors
+may be unreliable. For example, 500 patients from five hospitals still
+give me only five independent groups.</li>
+<li>If people are more likely to miss later visits based on their
+earlier outcomes, I would consider an extension such as weighted
+GEE.</li>
+</ul>
+</div>
+<div id="reasons-to-use-a-mixed-model" class="section level2" number="3.4">
+<h2><span class="header-section-number">3.4</span> Reasons to use a
+mixed model</h2>
+<ul>
+<li>A random intercept allows each child to have a different baseline
+tendency toward infection and lets me estimate how much that tendency
+varies across children.</li>
+<li>A random slope can capture differences in how quickly people’s
+outcomes change over time.</li>
+<li>A mixed model can use a patient’s earlier measurements to help
+predict a future outcome for that patient.</li>
+</ul>
+</div>
+<div id="reasons-to-think-twice-about-using-a-mixed-model" class="section level2" number="3.5">
+<h2><span class="header-section-number">3.5</span> Reasons to think
+twice about using a mixed model</h2>
+<ul>
+<li>In a logistic mixed model, the odds ratio is interpreted at a given
+value of the random effect. If my collaborator wants a population-level
+odds ratio, I would need an extra averaging step.</li>
+<li>A complex mixed model can be hard to fit when data are sparse. For
+example, a random slope may be difficult to estimate if most patients
+have only one or two visits.</li>
+<li>The model makes assumptions about the distribution of the random
+effects, often that they follow a normal distribution. I would consider
+how sensitive the results are to that choice.</li>
+</ul>
+</div>
+</div>
 
 
 

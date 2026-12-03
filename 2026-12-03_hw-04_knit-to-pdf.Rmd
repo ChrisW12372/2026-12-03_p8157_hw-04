@@ -1,0 +1,423 @@
+---
+title: "2026-12-03_hw-04"
+author: "Chris"
+date: "2026-12-03"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+# Load the ICHS data
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+library(nlme)
+library(knitr)
+library(kableExtra)
+
+load("data/ICHS.RData")
+```
+
+# Question 1
+
+## Parse the model formula
+
+Extract a single `(1 | group)` term and retain the fixed-effects formula and its environment.
+
+```{r parse-formula}
+parse_ri_formula <- function(formula) {
+  if (!inherits(formula, "formula") || length(formula) != 3L) {
+    stop("Provide a two-sided model formula.")
+  }
+
+  random_terms <- list()
+  remove_random <- function(expr) {
+    if (!is.call(expr)) {
+      return(expr)
+    }
+
+    operator <- expr[[1L]]
+    if (identical(operator, quote(`(`))) {
+      return(remove_random(expr[[2L]]))
+    }
+    if (identical(operator, quote(`|`))) {
+      random_terms[[length(random_terms) + 1L]] <<- expr
+      return(NULL)
+    }
+    if (identical(operator, quote(`+`)) && length(expr) == 3L) {
+      left <- remove_random(expr[[2L]])
+      right <- remove_random(expr[[3L]])
+      if (is.null(left)) return(right)
+      if (is.null(right)) return(left)
+      return(call("+", left, right))
+    }
+    if (identical(operator, quote(`-`)) && length(expr) == 3L) {
+      left <- remove_random(expr[[2L]])
+      if (is.null(left)) left <- 1
+      return(call("-", left, expr[[3L]]))
+    }
+    expr
+  }
+
+  fixed_rhs <- remove_random(formula[[3L]])
+  random_term <- if (length(random_terms) == 1L) random_terms[[1L]]
+  valid_random <- !is.null(random_term) &&
+    is.numeric(random_term[[2L]]) && random_term[[2L]] == 1 &&
+    is.symbol(random_term[[3L]])
+  if (!valid_random || any(all.names(fixed_rhs) %in% c("|", "||"))) {
+    stop("Specify one additive random intercept as (1 | group).")
+  }
+
+  if (is.null(fixed_rhs)) fixed_rhs <- 1
+  fixed_formula <- formula
+  fixed_formula[[3L]] <- fixed_rhs
+  list(formula = fixed_formula, group = as.character(random_term[[3L]]))
+}
+```
+
+## Prepare the response, design matrix, and groups
+
+Use the same complete rows for the response, fixed effects, and grouping variable. For a two-level factor response, the second level is the event.
+
+```{r prepare-data}
+prepare_ri_data <- function(formula, data) {
+  specification <- parse_ri_formula(formula)
+  if (!is.data.frame(data) || !specification$group %in% names(data)) {
+    stop("'data' must be a data frame containing the grouping variable.")
+  }
+
+  group <- data[[specification$group]]
+  frame <- model.frame(specification$formula, data, na.action = na.pass)
+  rows <- complete.cases(frame) & !is.na(group)
+  frame <- droplevels(frame[rows, , drop = FALSE])
+
+  y <- model.response(frame)
+  if (is.factor(y) && nlevels(y) == 2L) y <- as.integer(y) - 1L
+  if (is.logical(y)) y <- as.integer(y)
+  if (!is.numeric(y) || !is.null(dim(y)) ||
+      !all(y %in% c(0, 1)) || length(unique(y)) != 2L) {
+    stop("The complete cases must contain both outcomes of a binary response.")
+  }
+
+  X <- model.matrix(attr(frame, "terms"), frame)
+  offset <- model.offset(frame)
+  if (is.null(offset)) offset <- numeric(length(y))
+  if (!all(is.finite(X)) || !all(is.finite(offset)) ||
+      ncol(X) == 0L || qr(X)$rank < ncol(X)) {
+    stop("The fixed-effects design must be finite and full rank with at least one column.")
+  }
+
+  groups <- split(seq_along(y), group[rows], drop = TRUE)
+  if (length(groups) < 2L) stop("At least two groups are required.")
+  list(y = y, X = X, offset = offset, groups = groups,
+       group_name = specification$group)
+}
+```
+
+## Construct the Gauss–Hermite nodes and weights
+
+The rule uses the weight function $e^{-x^2}$. With one node, the adaptive rule below reduces to the Laplace approximation.
+
+```{r quadrature-rule}
+gh_rule <- function(nAGQ) {
+  if (length(nAGQ) != 1L || !is.numeric(nAGQ) || !is.finite(nAGQ) ||
+      nAGQ < 1 || nAGQ != floor(nAGQ) || nAGQ > .Machine$integer.max) {
+    stop("'nAGQ' must be a positive integer.")
+  }
+  if (nAGQ == 1L) return(list(nodes = 0, log_weights = log(pi) / 2))
+
+  # Golub-Welsch rule for the physicists' Hermite polynomials.
+  indices <- seq_len(nAGQ - 1L)
+  jacobi <- matrix(0, nAGQ, nAGQ)
+  jacobi[cbind(indices, indices + 1L)] <- sqrt(indices / 2)
+  jacobi <- jacobi + t(jacobi)
+  decomposition <- eigen(jacobi, symmetric = TRUE)
+  log_weights <- log(pi) / 2 + 2 * log(abs(decomposition$vectors[1L, ]))
+  if (any(!is.finite(log_weights))) {
+    stop("Some quadrature weights rounded to zero. Use fewer nodes.")
+  }
+  list(nodes = decomposition$values, log_weights = log_weights)
+}
+```
+
+## Compute the conditional Bernoulli log-likelihood
+
+Evaluate each observation on the log scale and add the contributions within the group.
+
+```{r conditional-log-likelihood}
+bernoulli_loglik <- function(y, eta) {
+  sum(plogis(ifelse(y == 1, eta, -eta), log.p = TRUE))
+}
+```
+
+## Locate the group-specific mode and curvature
+
+Write the random intercept as $b = \sigma z$, with $z \sim N(0,1)$. On this scale the log-integrand is strictly concave. The normal term contributes $-z$ to its score and $1$ to its negative second derivative.
+
+```{r group-mode}
+ri_mode <- function(y, eta, sigma) {
+  score <- function(z) {
+    predictor <- eta + sigma * z
+    residual <- ifelse(y == 1, plogis(-predictor), -plogis(predictor))
+    sigma * sum(residual) - z
+  }
+
+  # Each Bernoulli score is bounded by y - 1 and y.
+  successes <- sum(y)
+  interval <- c(-sigma * (length(y) - successes) - 1, sigma * successes + 1)
+  mode <- uniroot(score, interval = interval, tol = 1e-10)$root
+
+  predictor <- eta + sigma * mode
+  curvature <- 1 + sigma^2 * sum(plogis(predictor) * plogis(-predictor))
+  list(mode = mode, curvature = curvature)
+}
+```
+
+## Sum positive quantities on the log scale
+
+```{r log-sum-exp}
+log_sum_exp <- function(log_values) {
+  largest <- max(log_values)
+  if (largest == -Inf) return(-Inf)
+  largest + log(sum(exp(log_values - largest)))
+}
+```
+
+## Integrate over one group's random intercept
+
+Center the nodes at the mode and scale them using the curvature. The Jacobian and the $e^{-x^2}$ weight correction are included in the log-likelihood.
+
+```{r group-integration}
+ri_group_loglik <- function(y, eta, sigma, rule) {
+  adaptation <- ri_mode(y, eta, sigma)
+  scale <- sqrt(2 / adaptation$curvature)
+  z <- adaptation$mode + scale * rule$nodes
+
+  log_joint <- dnorm(z, log = TRUE) +
+    vapply(z, function(value) bernoulli_loglik(y, eta + sigma * value), numeric(1))
+
+  # Undo the Hermite weight before applying the quadrature weights.
+  log(scale) + log_sum_exp(rule$log_weights + log_joint + rule$nodes^2)
+}
+```
+
+## Assemble the negative marginal log-likelihood
+
+The last parameter is the random intercept variance. At variance zero the model is an ordinary logistic regression.
+
+```{r marginal-log-likelihood}
+ri_negloglik <- function(parameters, model, rule) {
+  p <- ncol(model$X)
+  eta <- drop(model$X %*% parameters[seq_len(p)]) + model$offset
+  variance <- parameters[p + 1L]
+  if (variance == 0) return(-bernoulli_loglik(model$y, eta))
+
+  sigma <- sqrt(variance)
+  group_loglik <- vapply(model$groups, function(rows) {
+    ri_group_loglik(model$y[rows], eta[rows], sigma, rule)
+  }, numeric(1))
+  -sum(group_loglik)
+}
+```
+
+## Estimate the model parameters
+
+Use the ordinary logistic fit to initialize the fixed effects and evaluate the zero-variance boundary. Optimize the variance with a lower bound of zero.
+
+```{r optimize-model}
+optimize_ri <- function(model, rule) {
+  p <- ncol(model$X)
+  initial <- glm.fit(model$X, model$y, family = binomial(), offset = model$offset)
+  beta <- unname(initial$coefficients)
+  if (!initial$converged || any(!is.finite(beta))) {
+    stop("The initial logistic regression did not produce finite, converged estimates.")
+  }
+
+  parameter_scale <- c(1 / sqrt(colMeans(model$X^2)), 1)
+  boundary <- c(beta, 0)
+  boundary_value <- ri_negloglik(boundary, model, rule)
+
+  fit <- optim(c(beta, 1), ri_negloglik, model = model, rule = rule,
+               method = "L-BFGS-B", lower = c(rep(-Inf, p), 0),
+               control = list(parscale = parameter_scale, factr = 1e4,
+                              ndeps = rep(1e-4, p + 1L), maxit = 500))
+  if (fit$convergence != 0L) {
+    warning("Optimizer did not converge: ", fit$message, call. = FALSE)
+  }
+  if (boundary_value <= fit$value + 1e-7) {
+    fit$par <- boundary
+    fit$value <- boundary_value
+  }
+  fit
+}
+```
+
+## Summarize fixed effects
+
+For a converged interior fit, invert the joint Hessian to obtain fixed-effect standard errors. At a zero-variance boundary or with unavailable curvature, print the estimates with missing Wald statistics.
+
+```{r fixed-effects-table}
+ri_fixed_effects <- function(fit, model, rule) {
+  terms <- colnames(model$X)
+  p <- length(terms)
+  beta <- fit$par[seq_len(p)]
+  variance <- fit$par[p + 1L]
+  se <- rep(NA_real_, p)
+
+  if (fit$convergence == 0L && variance > 0) {
+    # Keep the Hessian's central differences inside the variance boundary.
+    steps <- c(1e-4 / sqrt(colMeans(model$X^2)), min(1e-4, variance / 4))
+    covariance <- tryCatch({
+      hessian <- optimHess(fit$par, ri_negloglik, model = model, rule = rule,
+                           control = list(ndeps = steps))
+      chol2inv(chol(hessian))
+    }, error = function(e) NULL)
+
+    if (!is.null(covariance)) se <- sqrt(diag(covariance)[seq_len(p)])
+  }
+
+  z <- beta / se
+  cbind(Estimate = setNames(beta, terms), "Std. Error" = se,
+        "z value" = z, "Pr(>|z|)" = 2 * pnorm(-abs(z)))
+}
+```
+
+## Calculate AIC and BIC
+
+Count the fixed-effect coefficients and the random intercept variance as model parameters. BIC uses the number of observations retained in the fit, as in the lecture example.
+
+```{r model-fit-criteria}
+ri_fit_criteria <- function(log_lik, n_fixed, n_obs) {
+  n_parameters <- n_fixed + 1L
+  deviance <- -2 * log_lik
+  c(AIC = deviance + 2 * n_parameters,
+    BIC = deviance + log(n_obs) * n_parameters)
+}
+```
+
+## Fit the logistic random intercept model
+
+```{r fit-model}
+fit_logistic_ri <- function(formula, data, nAGQ = 1L) {
+  model <- prepare_ri_data(formula, data)
+  rule <- gh_rule(nAGQ)
+  optimum <- optimize_ri(model, rule)
+  variance <- tail(optimum$par, 1L)
+  log_lik <- -optimum$value
+  n_obs <- length(model$y)
+  criteria <- ri_fit_criteria(log_lik, ncol(model$X), n_obs)
+
+  structure(
+    list(formula = formula, nAGQ = nAGQ, logLik = log_lik,
+         AIC = criteria[["AIC"]], BIC = criteria[["BIC"]],
+         variance = variance, std_dev = sqrt(variance),
+         fixed_effects = ri_fixed_effects(optimum, model, rule),
+         nobs = n_obs, n_groups = length(model$groups),
+         group = model$group_name, convergence = optimum$convergence),
+    class = "logistic_ri_fit"
+  )
+}
+```
+
+## Print the fitted model
+
+```{r print-model}
+print.logistic_ri_fit <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
+  method <- if (x$nAGQ == 1L) {
+    "Laplace approximation"
+  } else {
+    sprintf("adaptive Gauss-Hermite quadrature, %d nodes", x$nAGQ)
+  }
+  cat("Logistic random intercept model fit by maximum likelihood\n")
+  cat(sprintf("Integration method: %s\n", method))
+  cat("Formula: ", paste(deparse(x$formula), collapse = " "), "\n", sep = "")
+  cat("Maximized log-likelihood: ", format(x$logLik, digits = digits + 2L),
+      "\n", sep = "")
+  cat(sprintf("AIC: %.1f\nBIC: %.1f\n", x$AIC, x$BIC))
+
+  cat("\nRandom effects\n")
+  random_effects <- data.frame(Group = x$group, Name = "(Intercept)",
+                               Variance = x$variance, Std.Dev. = x$std_dev)
+  print(random_effects, row.names = FALSE, digits = digits)
+  cat(sprintf("Observations: %d, groups: %d\n", x$nobs, x$n_groups))
+
+  cat("\nFixed effects\n")
+  printCoefmat(x$fixed_effects, digits = digits, na.print = "NA", ...)
+  if (x$variance == 0) cat("Wald statistics are omitted at the zero-variance boundary.\n")
+  if (x$convergence != 0L) cat("Optimizer convergence code:", x$convergence, "\n")
+  invisible(x)
+}
+```
+
+## Fit the ICHS model
+
+```{r fit-ichs}
+fit_ichs <- fit_logistic_ri(
+  formula = infection ~ xerop + age + (1 | id),
+  data = ichs,
+  nAGQ = 1
+)
+
+print(fit_ichs)
+```
+
+
+
+# Question 2
+
+## Features shared by both approaches
+
+- Both can handle repeated measurements from the same person or observations from people in the same group, such as patients at the same hospital.
+- Both can adjust for factors like age and include terms such as time or a treatment-by-time interaction.
+- Both can be used for continuous, binary, and count outcomes.
+
+## Reasons to use a marginal model with GEE
+
+- I want to answer a population-level question. For example, among children of the same age, how does the average probability of infection differ between those with and without xerophthalmia?
+- I am mainly interested in estimating the overall association and reporting a confidence interval.
+- If I have enough independent groups and the mean model is correctly specified, I can use robust standard errors even if my assumed pattern of within-group correlation is incorrect.
+
+## Reasons to think twice about using GEE
+
+- If I want to know how much children differ in their baseline infection risk, a standard GEE does not estimate that variation.
+- With only a few independent groups, the usual robust standard errors may be unreliable. For example, 500 patients from five hospitals still give me only five independent groups.
+- If people are more likely to miss later visits based on their earlier outcomes, I would consider an extension such as weighted GEE.
+
+## Reasons to use a mixed model
+
+- A random intercept allows each child to have a different baseline tendency toward infection and lets me estimate how much that tendency varies across children.
+- A random slope can capture differences in how quickly people's outcomes change over time.
+- A mixed model can use a patient's earlier measurements to help predict a future outcome for that patient.
+
+## Reasons to think twice about using a mixed model
+
+- In a logistic mixed model, the odds ratio is interpreted at a given value of the random effect. If my collaborator wants a population-level odds ratio, I would need an extra averaging step.
+- A complex mixed model can be hard to fit when data are sparse. For example, a random slope may be difficult to estimate if most patients have only one or two visits.
+- The model makes assumptions about the distribution of the random effects, often that they follow a normal distribution. I would consider how sensitive the results are to that choice.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
